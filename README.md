@@ -1,6 +1,6 @@
 # nyc-charter-schools-map
 
-"""
+
 Map of NYC Charter Schools
 
 Interactive map of charter school locations in New York City's five boroughs.
@@ -16,4 +16,4 @@ Mobile-friendly
 Data
 Source: NYS Education Department charter school locations, published by the NYS GIS Program Office ("Charter K-12" feature layer).
 The page loads data/charter_schools.geojson if present; otherwise it queries the source API live
-"""
+
