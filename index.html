@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NYC Charter Schools Map</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  html, body { height: 100%; margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  #app { display: flex; height: 100%; }
+  #side { width: 320px; padding: 16px; box-sizing: border-box; overflow-y: auto; border-right: 1px solid #ddd; background: #fafafa; }
+  #map { flex: 1; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .sub { color: #666; font-size: 12px; margin-bottom: 14px; }
+  label { display: block; font-size: 12px; font-weight: 600; margin: 12px 0 4px; }
+  input[type=search], select { width: 100%; padding: 8px; box-sizing: border-box; font-size: 14px; }
+  .row { display: flex; align-items: center; gap: 6px; font-size: 13px; margin-top: 10px; }
+  #count { margin-top: 14px; font-size: 13px; font-weight: 600; }
+  .legend span { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+  .legend { font-size: 12px; margin-top: 12px; line-height: 1.8; }
+  #list { margin-top: 12px; font-size: 12px; }
+  #list div { padding: 5px 0; border-bottom: 1px solid #eee; cursor: pointer; }
+  #list div:hover { background: #f0f0f0; }
+  #status { font-size: 12px; color: #a00; margin-top: 8px; }
+  .popup h3 { margin: 0 0 4px; font-size: 14px; }
+  .popup table { font-size: 12px; border-collapse: collapse; }
+  .popup td { padding: 1px 6px 1px 0; vertical-align: top; }
+  .popup td:first-child { color: #666; }
+  @media (max-width: 700px) { #app { flex-direction: column-reverse; } #side { width: 100%; height: 40%; } }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="side">
+    <h1>NYC Charter Schools</h1>
+    <div class="sub">Source: NYS Education Dept. via NYS GIS Program Office (Charter K-12 layer)</div>
+    <label for="q">Search by name or address</label>
+    <input id="q" type="search" placeholder="e.g. Success Academy, Harlem">
+    <label for="boro">Borough</label>
+    <select id="boro"><option value="">All boroughs</option></select>
+    <div class="row"><input type="checkbox" id="sa"><label for="sa" style="margin:0;font-weight:400">Highlight only Success Academy</label></div>
+    <div id="count"></div>
+    <div id="status"></div>
+    <div class="legend">
+      <div><span style="background:#e4572e"></span>Success Academy</div>
+      <div><span style="background:#2e6fe4"></span>Other charter schools</div>
+    </div>
+    <div id="list"></div>
+  </div>
+  <div id="map"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+// state charter school layer, filtered to a box around NYC
+const LIVE_URL = "https://nysgeohub.ny.gov/arcgis/rest/services/Education/NYS_Schools/FeatureServer/3/query"
+  + "?where=1%3D1&outFields=*&outSR=4326&f=geojson&inSR=4326"
+  + "&geometryType=esriGeometryEnvelope&spatialRel=esriSpatialRelIntersects"
+  + "&geometry=-74.27,40.48,-73.69,40.93";
+const SNAPSHOT_URL = "data/charter_schools.geojson"; // saved copy of the data, made by scripts/fetch_data.py
+
+const NYC_COUNTIES = {"bronx":"Bronx","kings":"Brooklyn","brooklyn":"Brooklyn","new york":"Manhattan","manhattan":"Manhattan","queens":"Queens","richmond":"Staten Island","staten island":"Staten Island"};
+const BORO_BY_ZIP = z => { z = +z; if (z>=10001&&z<=10282) return "Manhattan"; if (z>=10301&&z<=10314) return "Staten Island";
+  if (z>=10451&&z<=10475) return "Bronx"; if (z>=11201&&z<=11256) return "Brooklyn"; if (z>=11004&&z<=11697) return "Queens"; return ""; };
+
+const map = L.map("map").setView([40.73, -73.95], 11);
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom: 19, attribution: "&copy; OpenStreetMap contributors"}).addTo(map);
+
+const $ = id => document.getElementById(id);
+let schools = [], layer = L.layerGroup().addTo(map);
+
+const pick = (p, keys) => { for (const k of Object.keys(p)) if (keys.some(x => k.toUpperCase().includes(x)) && p[k]) return p[k]; return ""; };
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+function normalize(f) {
+  const p = f.properties || {};
+  const name = p.LEGAL_NAME || "Unnamed school";
+  const addr = [p.PHYSADDRLINE1, p.PHYSADDRLINE2, p.PHYSCITY, p.PHYSICALSTATE, p.PHYSZIPCD5].filter(Boolean).join(", ");
+  const county = String(p.COUNTY_DESC || "").toLowerCase().replace(/ county$/, "").trim();
+  // use county to get the borough; only fall back to zip if county is blank
+  const boro = NYC_COUNTIES[county] || (county ? "" : BORO_BY_ZIP(String(p.PHYSZIPCD5 || "").slice(0, 5)));
+  return { name, addr, boro, county, props: p, coords: f.geometry && f.geometry.coordinates,
+           isSA: /success academy/i.test(name) };
+}
+
+function render() {
+  const q = $("q").value.trim().toLowerCase(), b = $("boro").value, saOnly = $("sa").checked;
+  layer.clearLayers(); $("list").innerHTML = "";
+  const shown = schools.filter(s => (!b || s.boro === b) && (!saOnly || s.isSA) && (!q || (s.name + " " + s.addr).toLowerCase().includes(q)));
+  const pts = [];
+  shown.forEach(s => {
+    const [lng, lat] = s.coords;
+    const m = L.circleMarker([lat, lng], { radius: s.isSA ? 7 : 6, color: "#fff", weight: 1.5, fillOpacity: .9, fillColor: s.isSA ? "#e4572e" : "#2e6fe4" });
+    const rows = Object.entries(s.props).filter(([k,v]) => v !== null && v !== "" && k !== "LEGAL_NAME")
+      .map(([k,v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("");
+    m.bindPopup(`<div class="popup"><h3>${esc(s.name)}</h3><div>${esc(s.addr)}</div><table>${rows}</table></div>`, {maxWidth: 340});
+    m.addTo(layer); pts.push([lat, lng]);
+    const d = document.createElement("div"); d.textContent = s.name + (s.boro ? " · " + s.boro : "");
+    d.onclick = () => { map.setView([lat, lng], 15); m.openPopup(); };
+    $("list").appendChild(d);
+  });
+  $("count").textContent = `${shown.length} of ${schools.length} charter school locations`;
+  if (pts.length && (q || b || saOnly)) map.fitBounds(pts, {padding: [40,40], maxZoom: 15});
+}
+
+async function getJSON(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const j = await r.json();
+  if (j.error) throw new Error(j.error.message || "API error");
+  if (!Array.isArray(j.features)) throw new Error("Unexpected response format");
+  return j;
+}
+
+async function load() {
+  $("count").textContent = "Loading schools…";
+  let data, source;
+  try { data = await getJSON(SNAPSHOT_URL); source = "saved snapshot"; }
+  catch { data = await getJSON(LIVE_URL); source = "live state API"; }
+  schools = data.features.filter(f => f.geometry && Array.isArray(f.geometry.coordinates)).map(normalize)
+    .filter(s => s.boro); // the box also catches Nassau/Westchester, so drop those
+  if (!schools.length) throw new Error("No NYC schools found in data");
+  [...new Set(schools.map(s => s.boro))].sort().forEach(b => { const o = document.createElement("option"); o.value = o.textContent = b; $("boro").appendChild(o); });
+  $("status").style.color = "#666"; $("status").textContent = "Data: " + source;
+  render();
+}
+["q","boro","sa"].forEach(id => $(id).addEventListener(id === "q" ? "input" : "change", render));
+load().catch(e => { $("count").textContent = ""; $("status").style.color = "#a00"; $("status").textContent = "Could not load data: " + e.message + ". Try refreshing, or run scripts/fetch_data.py to save a local snapshot."; });
+</script>
+</body>
+</html>
